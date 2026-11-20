@@ -31,7 +31,7 @@ hosts:
       enabled: true
       folder: gentoo-penguin
 
-  gen2desk:
+  box:
     chassis: desktop
     lockscreen: pneguin/1920x1080.png
     static_background: hostname/pink/gen2desk_1920x1080.png
