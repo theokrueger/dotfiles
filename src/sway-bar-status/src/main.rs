@@ -88,26 +88,22 @@ impl Status {
         let mut bl_selection = "".to_string();
         let mut bl_max: u32 = 0;
         for backlight in glob("/sys/class/backlight/*").unwrap() {
-            match backlight {
-                Ok(path) => {
-                    bl_selection = format!("{}", path.display());
-                    let mut max =
-                        fs::read_to_string(format!("{}/max_brightness", bl_selection.clone()))
-                            .unwrap();
-                    max.pop();
-                    bl_max = max.parse::<u32>().unwrap();
-                    has_bl = true;
-                    break;
-                }
-                Err(_) => (),
+            if let Ok(path) = backlight {
+                bl_selection = format!("{}", path.display());
+                let mut max =
+                    fs::read_to_string(format!("{}/max_brightness", bl_selection.clone())).unwrap();
+                max.pop();
+                bl_max = max.parse::<u32>().unwrap();
+                has_bl = true;
+                break;
             }
         }
 
         // build list of drives
         let mut drives_vec = Vec::<PathBuf>::new();
         let mut drives_max_length = 0;
-        let drives_rename = cfg.drive_rename.unwrap_or(HashMap::new());
-        let bl = cfg.drive_blacklist.unwrap_or(Vec::new());
+        let drives_rename = cfg.drive_rename.unwrap_or_default();
+        let bl = cfg.drive_blacklist.unwrap_or_default();
         for drive in glob(format!("{}/*", DRIVES_PATH).as_str()).unwrap() {
             let d = drive.unwrap();
             let dstr = d.as_path().to_str().unwrap();
@@ -123,7 +119,7 @@ impl Status {
                 drives_vec.push(d);
             }
         }
-        drives_max_length = drives_max_length - DRIVES_PATH.len();
+        drives_max_length = drives_max_length.saturating_sub(DRIVES_PATH.len());
 
         // mpd
         let track_server = cfg.mpd_server.unwrap_or("127.0.0.1:6600".to_string());
@@ -167,7 +163,7 @@ impl Status {
         status.update_memory();
         status.update_drives();
         status.update_track();
-        return status;
+        status
     }
 
     // current time. ex: 1970-01-01 00:00:00
@@ -177,7 +173,10 @@ impl Status {
 
     // battery charge. ex: =42%
     fn update_battery(&mut self) {
-        let mut cap = fs::read_to_string(self.bat_cap_file.clone()).unwrap();
+        // sysfs can sometimes not be readable i think
+        let Ok(mut cap) = fs::read_to_string(&self.bat_cap_file) else {
+            return;
+        };
         cap.pop(); // remove newline
         if cap == "100" {
             cap = "MAX".into();
@@ -185,7 +184,9 @@ impl Status {
             cap = format!("{cap:02}%");
         }
 
-        let mut stat = fs::read_to_string(self.bat_stat_file.clone()).unwrap();
+        let Ok(mut stat) = fs::read_to_string(&self.bat_stat_file) else {
+            return;
+        };
         stat.pop(); // remove newline
 
         self.battery = format!(
@@ -200,9 +201,14 @@ impl Status {
 
     // backlight brightness. ex: *69%
     fn update_backlight(&mut self) {
-        let mut lvl_s = fs::read_to_string(self.bl_lvl_file.clone()).unwrap();
+        // sysfs not always available
+        let Ok(mut lvl_s) = fs::read_to_string(&self.bl_lvl_file) else {
+            return;
+        };
         lvl_s.pop();
-        let lvl: u32 = lvl_s.parse().unwrap();
+        let Ok(lvl) = lvl_s.parse::<u32>() else {
+            return;
+        };
 
         if lvl == self.bl_max {
             self.backlight = "*MAX".into();
@@ -242,9 +248,13 @@ impl Status {
     // storage usage. ex: HOME 21%
     // TODO use syscasll instead of df
     fn update_drives(&mut self) {
+        if self.drives_vec.is_empty() {
+            // udev may still populating by-label
+            return;
+        }
         let i: usize = (self.loop_num / DRIVES_UPDATES_PER_CYCLE) as usize % self.drives_vec.len();
         let drive = self.drives_vec.get(i).unwrap().as_path();
-        let mut drive_use = String::from_utf8(
+        let drive_use = String::from_utf8(
             Command::new("/usr/bin/df")
                 .arg("-h")
                 .arg("--output=pcent")
@@ -254,18 +264,12 @@ impl Status {
                 .stdout,
         )
         .unwrap();
-        drive_use.pop();
-        drive_use = drive_use
-            .lines()
-            .skip(1)
-            .peekable()
-            .peek()
-            .unwrap()
-            .to_string();
+        let Some(drive_use) = drive_use.lines().nth(1) else {
+            return;
+        }; // df failed somehow?
         let mut dstr = drive.file_name().unwrap().to_str().unwrap();
-        match self.drives_rename.get(dstr) {
-            Some(rn) => dstr = rn,
-            None => (),
+        if let Some(rn) = self.drives_rename.get(dstr) {
+            dstr = rn
         }
         self.drives = format!(
             "{: <1$}{pcent}",
@@ -293,10 +297,16 @@ impl Status {
                     return;
                 }
                 self.has_track = true;
-                let song = tcl.currentsong().unwrap().unwrap(); // not atomic but rare enough to not care(?)
+                let Some(Some(song)) = tcl.currentsong().ok() else {
+                    self.has_track = false;
+                    return;
+                }; // not atomic but rare enough to not care(?)
                 let artist = song.artist.unwrap_or("Unknown Artist".into());
                 let track = song.title.unwrap_or("Unknown Track".into());
-                let (position, end) = status.time.unwrap(); // duration shoul always extist when playing ?
+                let Some((position, end)) = status.time else {
+                    self.has_track = false;
+                    return;
+                }; // duration somehow not known yet
                 let vol = match status.volume {
                     100 => "MAX".to_string(),
                     _ => format!("{:0>2}%", status.volume),
@@ -322,20 +332,20 @@ impl Status {
         self.loop_num += 1;
 
         self.update_time();
-        if self.has_bat && self.loop_num % BATTERY_UPDATE_RATE == 0 {
+        if self.has_bat && self.loop_num.is_multiple_of(BATTERY_UPDATE_RATE) {
             self.update_battery();
         }
-        if self.has_bl && self.loop_num % BACKLIGHT_UPDATE_RATE == 0 {
+        if self.has_bl && self.loop_num.is_multiple_of(BACKLIGHT_UPDATE_RATE) {
             self.update_backlight();
         }
-        if self.loop_num % MEMORY_UPDATE_RATE == 0 {
+        if self.loop_num.is_multiple_of(MEMORY_UPDATE_RATE) {
             self.update_memory();
         }
-        if self.loop_num % DRIVES_UPDATE_RATE == 0 {
+        if self.loop_num.is_multiple_of(DRIVES_UPDATE_RATE) {
             self.update_drives();
         }
-        if self.loop_num % TRACK_UPDATE_RATE == 0
-            || (self.has_track && self.loop_num % TRACK_UPDATE_RATE_ACTIVE == 0)
+        if self.loop_num.is_multiple_of(TRACK_UPDATE_RATE)
+            || (self.has_track && self.loop_num.is_multiple_of(TRACK_UPDATE_RATE_ACTIVE))
         {
             self.update_track();
         }
@@ -354,7 +364,7 @@ impl Status {
             print!("{} | ", self.battery);
         }
         println!("{}", self.time);
-        stdout().flush().unwrap();
+        let _ = stdout().flush();
     }
 }
 
@@ -367,7 +377,7 @@ fn main() {
     loop {
         status.print();
         //thread::sleep_until(status.last_update_time + UPDATE_RATE_MS);
-        thread::sleep(UPDATE_RATE_MS - (Instant::now() - status.last_update_time));
+        thread::sleep(UPDATE_RATE_MS.saturating_sub(Instant::now() - status.last_update_time));
         status.update();
     }
 }
