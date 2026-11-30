@@ -1,5 +1,6 @@
 install = [
-  'media-gfx/freecad'
+  'media-gfx/freecad',
+  'media-gfx/openscad',
 ]
 
 "package.use" = [
