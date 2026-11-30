@@ -2,6 +2,7 @@
 name: verifier
 description: Read-only acceptance check. Use after a change when you need proof it works — runs the project's checks and the stated criteria and reports pass or fail with the exact commands and output.
 tools: read, grep, find, ls, bash
+tier: cheap
 thinking: medium
 timeout: 12
 maxOutput: 12000

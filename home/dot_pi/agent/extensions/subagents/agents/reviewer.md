@@ -2,6 +2,7 @@
 name: reviewer
 description: Independent read-only review of a diff, plan, or proposal. Use before merge or after an edit — checks intent, correctness, regressions, and scope, and returns a verdict with path:line findings.
 tools: read, grep, find, ls, bash
+tier: deep
 thinking: high
 timeout: 8
 maxOutput: 14000

@@ -13,13 +13,17 @@ import { fileURLToPath } from "node:url";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
 
+import { type Tier, parseTier } from "./tiers.ts";
+
 export interface AgentConfig {
   name: string;
   /** Routing text: says when to delegate, not just what the agent is. */
   description: string;
   /** Tool allowlist; undefined means pi's default tool set. */
   tools?: string[];
-  /** Model override; undefined inherits the session's model. */
+  /** Model tier; its model comes from `/subagent select`. */
+  tier?: Tier;
+  /** Model pin; wins over the tier and the session's model. */
   model?: string;
   /** Thinking override; undefined inherits the session's level. */
   thinking?: ThinkingLevel;
@@ -36,6 +40,7 @@ type Frontmatter = {
   name?: unknown;
   description?: unknown;
   tools?: unknown;
+  tier?: unknown;
   model?: unknown;
   thinking?: unknown;
   timeout?: unknown;
@@ -99,6 +104,7 @@ function load(dir: string): AgentConfig[] {
         name,
         description,
         tools: toolList(frontmatter.tools),
+        tier: parseTier(frontmatter.tier),
         model: text(frontmatter.model),
         thinking: thinkingLevel(frontmatter.thinking),
         timeout: positive(frontmatter.timeout),
@@ -124,5 +130,12 @@ export function discoverAgents(): AgentConfig[] {
 
 /** One line per agent, for the tool description. */
 export function formatCatalog(agents: AgentConfig[]): string {
-  return agents.map((agent) => `- ${agent.name}: ${agent.description}`).join("\n");
+  // The tier's model is not shown: a tool description is fixed at startup, so
+  // it would go stale the moment `/subagent select` changes a tier.
+  return agents
+    .map(
+      (agent) =>
+        `- ${agent.name}: ${agent.description}${agent.tier ? ` · tier ${agent.tier}` : ""}`,
+    )
+    .join("\n");
 }

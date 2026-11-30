@@ -2,6 +2,7 @@
 name: scout
 description: Read-only local recon. Use first when you do not know where the relevant code lives — returns the minimum file, symbol, and data-flow map another agent needs to act.
 tools: read, grep, find, ls, bash
+tier: cheap
 thinking: low
 timeout: 4
 maxOutput: 12000

@@ -2,6 +2,7 @@
 name: worker
 description: Implementation with write access. Use when the task is specified and the files or seams are known — makes the smallest correct change and reports what changed, what was verified, and what needs a decision.
 tools: read, grep, find, ls, bash, edit, write
+tier: standard
 thinking: high
 timeout: 12
 maxOutput: 16000

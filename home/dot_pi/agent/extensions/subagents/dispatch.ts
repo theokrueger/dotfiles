@@ -17,6 +17,7 @@ import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 
 import type { AgentConfig } from "./agents.ts";
+import type { Tier } from "./tiers.ts";
 
 /** Defaults for an agent that pins no budget in its frontmatter. */
 const DEFAULT_TIMEOUT_MINUTES = 10;
@@ -36,15 +37,29 @@ export interface Outcome {
   error?: string;
   turns: number;
   cost: number;
+  /** Output tokens, summed from the child's own usage reports. */
+  tokens: number;
   durationMs: number;
+  /** Model the child ran on, and the tier it was dispatched as. */
+  model?: string;
+  tier?: Tier;
+}
+
+/** Live counters for a running child, refreshed at every assistant message. */
+export interface Progress {
+  turns: number;
+  cost: number;
+  tokens: number;
 }
 
 export interface RunOptions {
   agent: AgentConfig;
   task: string;
   cwd: string;
-  /** Parent model, used only when the agent does not pin its own. */
+  /** Model the child runs on; the caller has already applied the tier mapping. */
   model?: string;
+  /** Tier the caller dispatched as; recorded for status only. */
+  tier?: Tier;
   thinking?: ThinkingLevel;
   signal?: AbortSignal;
   /**
@@ -52,6 +67,8 @@ export interface RunOptions {
    * values correct a char-based overestimate once `message_end` reports usage.
    */
   onTokens?: (tokens: number) => void;
+  /** Running totals, so a run in flight can report what it has spent so far. */
+  onProgress?: (progress: Progress) => void;
 }
 
 /** What the child has said so far. */
@@ -60,6 +77,7 @@ interface State {
   stderr: string;
   turns: number;
   cost: number;
+  tokens: number;
   timedOut: boolean;
   aborted: boolean;
   stopReason?: AssistantMessage["stopReason"];
@@ -75,6 +93,7 @@ export async function runSubagent(options: RunOptions): Promise<Outcome> {
     stderr: "",
     turns: 0,
     cost: 0,
+    tokens: 0,
     timedOut: false,
     aborted: false,
   };
@@ -85,7 +104,10 @@ export async function runSubagent(options: RunOptions): Promise<Outcome> {
     error,
     turns: state.turns,
     cost: state.cost,
+    tokens: state.tokens,
     durationMs: Date.now() - startedAt,
+    model: options.model,
+    tier: options.tier,
   });
 
   if (options.signal?.aborted) return finish("aborted", "Aborted before starting");
@@ -143,8 +165,7 @@ function failure(state: State): string | undefined {
 /** The child's argv. The task is prefixed so it cannot be read as a flag. */
 function invocation(options: RunOptions): { command: string; args: string[] } {
   const args = ["--mode", "json", "--print", "--no-session", "--no-extensions"];
-  const model = options.agent.model ?? options.model;
-  if (model) args.push("--model", model);
+  if (options.model) args.push("--model", options.model);
   if (options.thinking) args.push("--thinking", options.thinking);
   if (options.agent.tools?.length) args.push("--tools", options.agent.tools.join(","));
   if (options.agent.systemPrompt) args.push("--append-system-prompt", options.agent.systemPrompt);
@@ -244,7 +265,10 @@ function trackEvents(options: RunOptions, state: State) {
   let forwarded = 0;
 
   const forward = (tokens: number) => {
-    if (tokens !== 0) options.onTokens?.(tokens);
+    if (tokens === 0) return;
+    // Deltas are corrections within a turn, so the running sum is the total.
+    state.tokens = Math.max(0, state.tokens + tokens);
+    options.onTokens?.(tokens);
   };
 
   const trackMessage = (message: AssistantMessage) => {
@@ -263,6 +287,12 @@ function trackEvents(options: RunOptions, state: State) {
     if (tokens > 0) forward(tokens - forwarded);
     chars = 0;
     forwarded = 0;
+
+    options.onProgress?.({
+      turns: state.turns,
+      cost: state.cost,
+      tokens: state.tokens,
+    });
   };
 
   return (line: string) => {

@@ -2,6 +2,7 @@
 name: debugger
 description: Read-only failure isolation. Use when something fails and the cause is unknown — reproduces the failure, narrows it to a specific line with proof, and proposes the minimal fix without editing.
 tools: read, grep, find, ls, bash
+tier: deep
 thinking: high
 timeout: 10
 maxOutput: 12000
