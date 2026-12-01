@@ -21,6 +21,10 @@ install = [
   'sys-devel/crossdev',
   'sys-devel/mold',
 
+  # rust
+  'dev-util/rust',
+  'dev-util/rustup',
+
   # web
   'net-libs/nodejs',
   'www-apps/zola',
@@ -33,4 +37,5 @@ install = [
 
 "package.accept_keywords" = [
   'dev-util/shellcheck ~amd64',
+  'dev-util/rustup ~amd64',
 ]

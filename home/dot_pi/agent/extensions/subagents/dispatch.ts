@@ -17,7 +17,6 @@ import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 
 import type { AgentConfig } from "./agents.ts";
-import type { Tier } from "./tiers.ts";
 
 /** Defaults for an agent that pins no budget in its frontmatter. */
 const DEFAULT_TIMEOUT_MINUTES = 10;
@@ -40,9 +39,6 @@ export interface Outcome {
   /** Output tokens, summed from the child's own usage reports. */
   tokens: number;
   durationMs: number;
-  /** Model the child ran on, and the tier it was dispatched as. */
-  model?: string;
-  tier?: Tier;
 }
 
 /** Live counters for a running child, refreshed at every assistant message. */
@@ -58,8 +54,6 @@ export interface RunOptions {
   cwd: string;
   /** Model the child runs on; the caller has already applied the tier mapping. */
   model?: string;
-  /** Tier the caller dispatched as; recorded for status only. */
-  tier?: Tier;
   thinking?: ThinkingLevel;
   signal?: AbortSignal;
   /**
@@ -67,10 +61,9 @@ export interface RunOptions {
    * values correct a char-based overestimate once `message_end` reports usage.
    */
   onTokens?: (tokens: number) => void;
-  /** Running totals, so a run in flight can report what it has spent so far. */
-  onProgress?: (progress: Progress) => void;
+  /** Refreshed in place at every assistant message, for live cost and turn counts. */
+  progress?: Progress;
 }
-
 /** What the child has said so far. */
 interface State {
   output: string;
@@ -106,8 +99,6 @@ export async function runSubagent(options: RunOptions): Promise<Outcome> {
     cost: state.cost,
     tokens: state.tokens,
     durationMs: Date.now() - startedAt,
-    model: options.model,
-    tier: options.tier,
   });
 
   if (options.signal?.aborted) return finish("aborted", "Aborted before starting");
@@ -288,11 +279,11 @@ function trackEvents(options: RunOptions, state: State) {
     chars = 0;
     forwarded = 0;
 
-    options.onProgress?.({
-      turns: state.turns,
-      cost: state.cost,
-      tokens: state.tokens,
-    });
+    if (options.progress) {
+      options.progress.turns = state.turns;
+      options.progress.cost = state.cost;
+      options.progress.tokens = state.tokens;
+    }
   };
 
   return (line: string) => {

@@ -21,26 +21,27 @@
  *   /subagent select cheap anthropic/claude-haiku-4-5
  *   /subagent select cheap inherit              back to the session's model
  *   /subagent select reset                      every tier inherits
+ *
+ * Tab completes the subcommands, the tiers, and the model ids (`/subagent select`).
  */
 
 import type {
   ExtensionAPI,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { Box, Text } from "@earendil-works/pi-tui";
+import { Box, type SelectItem, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
 import { discoverAgents, formatCatalog } from "./agents.ts";
 import { type Outcome, type Progress, runSubagent } from "./dispatch.ts";
+import { FilterList } from "./picker.ts";
 import {
   TIERS,
-  type ModelSource,
   type Tier,
   type TierModels,
-  isTier,
   loadTiers,
   modelId,
-  resolveModel,
+  parseTier,
   saveTiers,
 } from "./tiers.ts";
 
@@ -52,6 +53,16 @@ const STATUS_ENTRY = "subagent-status";
 const ICON = { completed: "✓", aborted: "■", failed: "✗" };
 /** Settled summaries stay readable by handle, but a long session must not keep all of them. */
 const MAX_KEPT = 100;
+/** Answers a picker can return besides a tier or model id. */
+const INHERIT = "inherit";
+const RESET = "reset";
+const MANUAL = "type a model id…";
+const USAGE = `/subagent select <${TIERS.join("|")}> <provider/model|inherit>\n/subagent select reset`;
+/** First-word completions, and the reason each exists. */
+const SUBCOMMANDS = [
+  { value: "status", description: "running subagents and session totals" },
+  { value: "select", description: "set the model for each tier" },
+];
 
 /** One dispatched child, from spawn to summary. */
 interface Run {
@@ -61,7 +72,6 @@ interface Run {
   tier?: Tier;
   /** Model the child runs on, resolved at dispatch time. */
   model?: string;
-  source: ModelSource;
   /** The dispatched task, so status can say what a run is doing. */
   task: string;
   startedAt: number;
@@ -80,7 +90,6 @@ interface Run {
 
 /** What this session has spent on subagents, folded from each settled run. */
 interface Totals {
-  runs: number;
   completed: number;
   failed: number;
   aborted: number;
@@ -89,18 +98,19 @@ interface Totals {
   cost: number;
 }
 
+/** The runs this session finished, for the report's "N runs" line. */
+const finished = (totals: Totals) =>
+  totals.completed + totals.failed + totals.aborted;
+
 /** One run in flight, as `/subagent status` shows it. */
 interface StatusRun {
   id: string;
-  agent: string;
   tier?: Tier;
-  source: ModelSource;
   model?: string;
   task: string;
   elapsedMs: number;
   turns: number;
   cost: number;
-  tokens: number;
 }
 
 /** The payload of a `/subagent status` entry, persisted so it re-renders. */
@@ -121,7 +131,6 @@ export default function (pi: ExtensionAPI) {
   let inflight = 0;
   /** Everything this session has spent on subagents, across settled runs. */
   const totals: Totals = {
-    runs: 0,
     completed: 0,
     failed: 0,
     aborted: 0,
@@ -184,7 +193,6 @@ export default function (pi: ExtensionAPI) {
 
   /** Fold a finished run into the session totals. */
   const tally = (outcome: Outcome) => {
-    totals.runs += 1;
     totals[outcome.status] += 1;
     totals.turns += outcome.turns;
     totals.tokens += outcome.tokens;
@@ -253,26 +261,25 @@ export default function (pi: ExtensionAPI) {
         };
       }
 
-      const choice = resolveModel(
-        agent,
-        loadTiers(),
-        ctx.model ? modelId(ctx.model) : undefined,
-      );
-      // Only an inherited model keeps the parent's thinking level: a pinned or
-      // tiered model may not support it.
+      // Precedence: the agent's own pin, its tier's model, then the session's.
+      const tiers = loadTiers();
+      const tiered = agent.tier ? tiers[agent.tier] : undefined;
+      const model =
+        agent.model ?? tiered ?? (ctx.model ? modelId(ctx.model) : undefined);
+      // A pinned or tiered model may not support the parent's thinking level.
       const thinking =
         agent.thinking ??
-        (choice.source === "session" ? ctx.thinkingLevel : undefined);
-      // Live counters the child refreshes; the footer and status read them in place.
+        (agent.model || tiered ? undefined : ctx.thinkingLevel);
+      // Counters the child refreshes in place while it streams.
       const progress: Progress = { turns: 0, cost: 0, tokens: 0 };
 
       const options = {
         agent,
         task: params.task,
         cwd: ctx.cwd,
-        model: choice.model,
-        tier: agent.tier,
+        model,
         thinking,
+        progress,
         // The child is another process with its own (disabled) bus, so forward
         // its output tokens here for the session-wide TPS footer.
         onTokens: (tokens: number) =>
@@ -280,7 +287,6 @@ export default function (pi: ExtensionAPI) {
             tokens,
             source: `subagent:${agent.name}`,
           }),
-        onProgress: (update: Progress) => Object.assign(progress, update),
       };
 
       lastCtx = ctx;
@@ -291,8 +297,7 @@ export default function (pi: ExtensionAPI) {
         id,
         agent: agent.name,
         tier: agent.tier,
-        model: choice.model,
-        source: choice.source,
+        model,
         task: params.task,
         startedAt: Date.now(),
         controller,
@@ -433,6 +438,24 @@ export default function (pi: ExtensionAPI) {
 
   // ── `/subagent` — tiers and status ────────────────────────────────────────
 
+  /** Model ids the pickers and completions offer. Completions get no context, so this is cached. */
+  let known: string[] = [];
+  const catalogue = (ctx: ExtensionContext): string[] => {
+    const models = ctx.scopedModels.length
+      ? ctx.scopedModels.map((entry) => entry.model)
+      : ctx.modelRegistry.getAvailable();
+    // A tier may name a model the catalogue does not list (a virtual model).
+    const configured = Object.values(loadTiers()).filter(
+      (id): id is string => Boolean(id),
+    );
+    return [...new Set([...models.map(modelId), ...configured])].sort((a, b) =>
+      a.localeCompare(b),
+    );
+  };
+  pi.on("session_start", (_event, ctx) => {
+    known = catalogue(ctx);
+  });
+
   /** Live runs plus what the session has spent, for one render. */
   const snapshot = (ctx: ExtensionContext): StatusReport => ({
     tiers: loadTiers(),
@@ -441,15 +464,12 @@ export default function (pi: ExtensionAPI) {
       .filter((run) => !run.settled)
       .map((run) => ({
         id: run.id,
-        agent: run.agent,
         tier: run.tier,
-        source: run.source,
         model: run.model,
         task: run.task,
         elapsedMs: Date.now() - run.startedAt,
         turns: run.progress.turns,
         cost: run.progress.cost,
-        tokens: run.progress.tokens,
       })),
     totals: { ...totals },
   });
@@ -467,99 +487,153 @@ export default function (pi: ExtensionAPI) {
   });
 
   /**
+   * A dialog list: filterable in the TUI, the plain selector elsewhere, because
+   * `ctx.ui.custom()` needs a terminal component.
+   */
+  const pick = (
+    title: string,
+    items: SelectItem[],
+    ctx: ExtensionContext,
+  ): Promise<string | undefined> =>
+    ctx.mode === "tui"
+      ? ctx.ui.custom<string | undefined>(
+          (_tui, theme, keybindings, done) =>
+            new FilterList(title, items, theme, keybindings, done),
+        )
+      : ctx.ui.select(
+          title,
+          items.map((item) => item.value),
+        );
+
+  /** Ask which tier to configure; undefined when cancelled or already reset. */
+  const askTier = async (ctx: ExtensionContext): Promise<Tier | undefined> => {
+    const tiers = loadTiers();
+    const picked = await pick(
+      "Subagent tiers",
+      [
+        ...TIERS.map((tier) => ({
+          value: tier,
+          label: tier,
+          description: tiers[tier] ?? "inherit (session model)",
+        })),
+        { value: RESET, label: "Reset all tiers" },
+      ],
+      ctx,
+    );
+    if (picked !== RESET) return parseTier(picked);
+
+    saveTiers({});
+    ctx.ui.notify("Every tier inherits the session's model again.", "info");
+    return undefined;
+  };
+
+  /** Ask which model a tier should use; undefined when cancelled. */
+  const askModel = async (
+    tier: Tier,
+    ctx: ExtensionContext,
+  ): Promise<string | undefined> => {
+    const picked = await pick(
+      `${tier}: which model?`,
+      [
+        { value: INHERIT, label: "inherit (session model)" },
+        ...known.map((id) => ({ value: id, label: id })),
+        { value: MANUAL, label: MANUAL },
+      ],
+      ctx,
+    );
+    if (picked !== MANUAL) return picked;
+
+    const typed = (
+      await ctx.ui.input(`provider/model for ${tier}`, "anthropic/claude-sonnet-4-5")
+    )?.trim();
+    return typed || undefined;
+  };
+
+  /** Persist one tier's model; undefined clears it back to inherit. */
+  const save = (tier: Tier, model: string | undefined, ctx: ExtensionContext) => {
+    const tiers = loadTiers();
+    if (model) tiers[tier] = model;
+    else delete tiers[tier];
+    saveTiers(tiers);
+    ctx.ui.notify(`Tier ${tier} → ${model ?? "inherit (session model)"}`, "info");
+  };
+
+  /**
    * `/subagent select` — one model per tier.
    *
-   * Given both arguments it runs headless (`select cheap inherit`), which is
+   * Naming both the tier and the model settles it without a dialog, which is
    * also the only form available when the session has no dialog-capable UI.
    */
   const select = async (rest: string[], ctx: ExtensionContext) => {
-    const tiers = loadTiers();
-    const usage = `/subagent select <${TIERS.join("|")}> <provider/model|inherit>\n/subagent select reset`;
+    const [name, value] = rest;
 
-    const save = (tier: Tier, model: string | undefined) => {
-      if (model) tiers[tier] = model;
-      else delete tiers[tier];
-      saveTiers(tiers);
-      ctx.ui.notify(
-        `Tier ${tier} → ${tiers[tier] ?? "inherit (session model)"}`,
-        "info",
-      );
-    };
-
-    if (rest[0] === "reset") {
+    if (name === RESET) {
       saveTiers({});
       ctx.ui.notify("Every tier inherits the session's model again.", "info");
       return;
     }
 
-    if (rest.length >= 2) {
-      const [name, value] = rest;
-      if (!isTier(name)) {
-        ctx.ui.notify(`Unknown tier "${name}".\n\n${usage}`, "warning");
-        return;
-      }
-      save(name, value === "inherit" || value === "clear" ? undefined : value);
+    const named = parseTier(name);
+    if (name && !named) {
+      ctx.ui.notify(`Unknown tier "${name}".\n\n${USAGE}`, "warning");
+      return;
+    }
+
+    if (named && value !== undefined) {
+      save(named, value === INHERIT ? undefined : value, ctx);
       return;
     }
 
     if (!ctx.hasUI) {
-      ctx.ui.notify(`This mode needs the model spelled out.\n\n${usage}`, "warning");
+      ctx.ui.notify(`This mode needs the model spelled out.\n\n${USAGE}`, "warning");
       return;
     }
 
-    let tier: Tier | undefined;
-    if (rest[0]) {
-      if (!isTier(rest[0])) {
-        ctx.ui.notify(`Unknown tier "${rest[0]}".\n\n${usage}`, "warning");
-        return;
-      }
-      tier = rest[0];
-    } else {
-      const menu = TIERS.map((name) => `${name} · ${tiers[name] ?? "inherit"}`);
-      const reset = "Reset all tiers";
-      const picked = await ctx.ui.select("Which tier?", [...menu, reset]);
-      if (!picked) return;
-      // A dialog may return a value that is not in the list (RPC defaults), so
-      // only the reset row may act on a non-menu choice.
-      if (picked === reset) {
-        saveTiers({});
-        ctx.ui.notify("Every tier inherits the session's model again.", "info");
-        return;
-      }
-      const name = TIERS[menu.indexOf(picked)];
-      if (!name) return;
-      tier = name;
-    }
+    const tier = named ?? (await askTier(ctx));
+    if (!tier) return;
 
-    // Scoped models mirror the built-in picker; otherwise offer the catalogue.
-    const catalogue = ctx.scopedModels.length
-      ? ctx.scopedModels.map((entry) => entry.model)
-      : ctx.modelRegistry.getAvailable();
-    const inherit = "inherit (session model)";
-    const manual = "type another model id…";
-    const options = [
-      inherit,
-      ...[...new Set(catalogue.map(modelId))].sort(),
-      manual,
-    ];
-    const picked = await ctx.ui.select(`${tier}: which model?`, options);
-    if (!picked || !options.includes(picked)) return;
-
-    if (picked === inherit) return save(tier, undefined);
-    if (picked === manual) {
-      const typed = (
-        await ctx.ui.input(`provider/model for ${tier}`, "anthropic/claude-sonnet-4-5")
-      )?.trim();
-      if (typed) save(tier, typed);
-      return;
-    }
-    save(tier, picked);
+    const model = await askModel(tier, ctx);
+    if (model === undefined) return;
+    save(tier, model === INHERIT ? undefined : model, ctx);
   };
 
   pi.registerCommand("subagent", {
     description:
       "Subagent tiers and status: /subagent status · /subagent select [tier] [model]",
+    getArgumentCompletions: (prefix) => {
+      const [word, tier, ...rest] = prefix.trimStart().split(/\s+/);
+
+      // Still typing the subcommand; accepting one adds the space for its arguments.
+      if (tier === undefined) {
+        return SUBCOMMANDS.filter(({ value }) =>
+          value.startsWith(word ?? ""),
+        ).map(({ value, description }) => ({
+          value: `${value} `,
+          label: value,
+          description,
+        }));
+      }
+
+      if (word !== "select") return null;
+
+      if (rest.length === 0) {
+        const tiers = loadTiers();
+        return TIERS.filter((name) => name.startsWith(tier)).map((name) => ({
+          value: `select ${name} `,
+          label: name,
+          description: tiers[name] ?? "inherit (session model)",
+        }));
+      }
+
+      // The third word is the model; parseTier rejects anything but a tier there.
+      if (rest.length > 1 || !parseTier(tier)) return null;
+      const query = rest[0].toLowerCase();
+      return [INHERIT, ...known]
+        .filter((id) => id.toLowerCase().includes(query))
+        .map((id) => ({ value: `select ${tier} ${id}`, label: id }));
+    },
     handler: async (args, ctx) => {
+      known = catalogue(ctx);
       const [verb, ...rest] = args.trim().split(/\s+/).filter(Boolean);
 
       if (!verb || verb === "status") {
@@ -663,9 +737,9 @@ function render(
   dim: Style = (text) => text,
   bold: Style = (text) => text,
 ): string {
-  const runs = `${r.totals.runs} ${r.totals.runs === 1 ? "run" : "runs"}`;
+  const runs = finished(r.totals);
   const lines = [
-    `${bold("Subagents")} ${dim(`${r.running.length} running · ${runs} this session`)}`,
+    `${bold("Subagents")} ${dim(`${r.running.length} running · ${runs} ${runs === 1 ? "run" : "runs"} this session`)}`,
   ];
 
   const labelW = Math.max(...TIERS.map((tier) => tier.length));
@@ -673,9 +747,7 @@ function render(
   for (const tier of TIERS) {
     const model = r.tiers[tier];
     const inherits = `inherit${r.sessionModel ? ` (${r.sessionModel})` : ""}`;
-    lines.push(
-      `${tier.padEnd(labelW + 2)}${model ?? dim(inherits)}`,
-    );
+    lines.push(`${tier.padEnd(labelW + 2)}${model ?? dim(inherits)}`);
   }
 
   if (r.running.length > 0) {
@@ -684,17 +756,17 @@ function render(
     for (const run of r.running) {
       const spent = `${turnsLabel(run.turns)} · ${duration(run.elapsedMs)} · $${run.cost.toFixed(4)}`;
       lines.push(
-        `${run.id.padEnd(idW + 2)}${dim(`${origin(run)} · `)}${run.model ?? "session model"}` +
+        `${run.id.padEnd(idW + 2)}${dim(`${run.tier ?? "session"} · `)}${run.model ?? "session model"}` +
           dim(` · ${spent}`),
       );
       // The task says what the run is doing; one line of it is enough here.
       const task = run.task.replace(/\s+/g, " ").trim();
-      if (task) lines.push(`${pad(idW + 2)}${dim(truncate(task, 64))}`);
+      if (task) lines.push(`${" ".repeat(idW + 2)}${dim(truncate(task, 64))}`);
     }
   }
 
   lines.push("", bold("Session"));
-  if (r.totals.runs === 0) {
+  if (runs === 0) {
     lines.push(
       dim(
         r.running.length > 0
@@ -705,19 +777,10 @@ function render(
   } else {
     const t = r.totals;
     lines.push(
-      `${runs} · ${t.completed} completed · ${t.failed} failed · ${t.aborted} aborted`,
+      `${runs} ${runs === 1 ? "run" : "runs"} · ${t.completed} completed · ${t.failed} failed · ${t.aborted} aborted`,
       `${count(t.tokens)} output tokens · ${turnsLabel(t.turns)} · $${t.cost.toFixed(4)}`,
     );
   }
 
   return lines.join("\n");
-}
-
-const pad = (width: number) => " ".repeat(width);
-
-/** How a run's model was chosen, in one word, beside the run's id. */
-function origin(run: StatusRun): string {
-  if (run.source === "agent") return "pinned";
-  if (run.source === "tier") return run.tier ?? "tier";
-  return "session";
 }
