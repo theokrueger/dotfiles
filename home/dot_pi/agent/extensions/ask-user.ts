@@ -148,6 +148,11 @@ function choiceDialog(
   deadline: number | undefined,
   signal: AbortSignal | undefined,
 ): Promise<Response | null> {
+  // `ui.custom()` snapshots the editor text when the dialog opens and writes it
+  // back when the dialog closes, which discards edits made while it was open
+  // (for example an external editor opened with C-g that saves mid-dialog).
+  // Remember the draft at close time and put it back over the stale snapshot.
+  let draftAtClose: string | undefined;
   return ui.custom<Response | null>(
     (tui, theme, keybindings, done) => {
       const multi = entry.allowMultiple;
@@ -189,6 +194,7 @@ function choiceDialog(
         if (closed) return;
         closed = true;
         clearTimers();
+        draftAtClose = ui.getEditorText();
         done(result);
       };
       const onAbort = () => close(null);
@@ -385,7 +391,14 @@ function choiceDialog(
       };
     },
     { blocked: { kind: "question", message: entry.question } },
-  );
+  ).then((result) => {
+    // The host has restored the pre-dialog snapshot by now; re-apply a draft that
+    // changed while the dialog was open (cancel and timeout count too).
+    if (draftAtClose !== undefined && ui.getEditorText() !== draftAtClose) {
+      ui.setEditorText(draftAtClose);
+    }
+    return result;
+  });
 }
 
 /** Ask one question. Returns null when the user cancels, times out, or aborts. */
