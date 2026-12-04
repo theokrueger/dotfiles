@@ -1,12 +1,19 @@
 {
-  "packages": ["npm:pi-lens"],
+  "defaultTools": [
+    "-read",
+    "-write",
+    "-edit",
+    "-grep",
+    "-find",
+    "-ls",
+    "-powershell"
+  ],
   "hideThinkingBlock": true,
   "terminal": {
     "showTerminalProgress": false
   },
   "followUpMode": "one-at-a-time",
   "enableSkillCommands": true,
-  "showCacheMissNotices": true,
   "quietStartup": true,
   "editorPaddingX": 0,
   "outputPad": 0,
@@ -20,5 +27,14 @@
   "treeFilterMode": "no-tools",
   "markdown": {
     "mermaid": "final"
+  },
+  "compaction": {
+    "enabled": false
+  },
+  "notices": {
+    "cacheMisses": true,
+    "cacheWarming": true,
+    "compactionCosts": true,
+    "reasoningDrops": true
   }
 }
