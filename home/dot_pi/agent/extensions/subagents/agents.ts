@@ -19,7 +19,7 @@ export interface AgentConfig {
   name: string;
   /** Routing text: says when to delegate, not just what the agent is. */
   description: string;
-  /** Tool allowlist; undefined means pi's default tool set. */
+  /** Tool allowlist; undefined means pi's default tool set. Dispatch adds MCP discovery. */
   tools?: string[];
   /** Model tier; its model comes from `/subagent select`. */
   tier?: Tier;

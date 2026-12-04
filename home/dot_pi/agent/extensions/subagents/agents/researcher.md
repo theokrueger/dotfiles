@@ -1,10 +1,10 @@
 ---
 name: researcher
-description: Read-only external research with sources. Use when the answer depends on docs, specs, versions, benchmarks, or recent changes outside this repository — returns a sourced brief, not a code change.
+description: Read-only external research with sources. Use when the answer depends on docs, specs, versions, or recent changes — returns a sourced brief, not a code change.
 tools: read, grep, find, ls, tool_search
 tier: standard
 thinking: medium
-timeout: 8
+timeout: 12
 maxOutput: 16000
 ---
 

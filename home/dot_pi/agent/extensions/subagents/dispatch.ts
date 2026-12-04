@@ -5,6 +5,11 @@
  * context window plus the tool allowlist, model, and prompt from its markdown
  * file. Only the child's last assistant message is read back.
  *
+ * The child loads no user extensions (this one would recurse), but MCP tools are
+ * deferred behind tool_search, so the built-in MCP and tool-search extensions are
+ * loaded explicitly and every child gets the discovery tool. The tool allowlist
+ * also admits `mcp__*`: direct-exposure MCP tools never pass through tool_search.
+ *
  * JSON mode exits 0 even when the run failed, so the final message decides the
  * status, not the exit code. A wall-clock timeout and an output cap keep a model
  * that loops from pinning the parent session; each comes from the agent's
@@ -27,6 +32,12 @@ const MAX_STDERR = 2_000;
 const CHARS_PER_TOKEN = 4;
 /** A grandchild can hold stdout open after pi exits; stop waiting after this. */
 const DRAIN_MS = 1_000;
+/**
+ * MCP tools are discovered rather than enumerated: deferred ones are loaded with
+ * tool_search, and `mcp__*` keeps direct-exposure ones from being filtered out by
+ * the allowlist.
+ */
+const MCP_TOOLS = ["tool_search", "mcp__*"];
 
 export interface Outcome {
   agent: string;
@@ -39,13 +50,6 @@ export interface Outcome {
   /** Output tokens, summed from the child's own usage reports. */
   tokens: number;
   durationMs: number;
-}
-
-/** Live counters for a running child, refreshed at every assistant message. */
-export interface Progress {
-  turns: number;
-  cost: number;
-  tokens: number;
 }
 
 export interface RunOptions {
@@ -61,8 +65,6 @@ export interface RunOptions {
    * values correct a char-based overestimate once `message_end` reports usage.
    */
   onTokens?: (tokens: number) => void;
-  /** Refreshed in place at every assistant message, for live cost and turn counts. */
-  progress?: Progress;
 }
 /** What the child has said so far. */
 interface State {
@@ -153,12 +155,36 @@ function failure(state: State): string | undefined {
   return line?.trim();
 }
 
+/**
+ * The child's `--tools` value. An agent with a list gets MCP discovery appended;
+ * one without keeps pi's defaults and adds tool_search with a modifier, because
+ * `--tools` cannot mix plain names with modifiers (and modifiers take no
+ * patterns, so `mcp__*` is only available to agents with a list).
+ */
+function toolsArg(tools: readonly string[] | undefined): string {
+  return tools?.length
+    ? [...new Set([...tools, ...MCP_TOOLS])].join(",")
+    : "+tool_search";
+}
+
 /** The child's argv. The task is prefixed so it cannot be read as a flag. */
 function invocation(options: RunOptions): { command: string; args: string[] } {
-  const args = ["--mode", "json", "--print", "--no-session", "--no-extensions"];
+  const args = [
+    "--mode",
+    "json",
+    "--print",
+    "--no-session",
+    "--no-extensions",
+    // Explicit paths still load with --no-extensions; MCP tools need both.
+    "-e",
+    "builtin:mcp",
+    "-e",
+    "builtin:tool-search",
+    "--tools",
+    toolsArg(options.agent.tools),
+  ];
   if (options.model) args.push("--model", options.model);
   if (options.thinking) args.push("--thinking", options.thinking);
-  if (options.agent.tools?.length) args.push("--tools", options.agent.tools.join(","));
   if (options.agent.systemPrompt) args.push("--append-system-prompt", options.agent.systemPrompt);
   args.push(`Task: ${options.task}`);
 
@@ -278,12 +304,6 @@ function trackEvents(options: RunOptions, state: State) {
     if (tokens > 0) forward(tokens - forwarded);
     chars = 0;
     forwarded = 0;
-
-    if (options.progress) {
-      options.progress.turns = state.turns;
-      options.progress.cost = state.cost;
-      options.progress.tokens = state.tokens;
-    }
   };
 
   return (line: string) => {

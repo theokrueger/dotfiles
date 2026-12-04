@@ -1,10 +1,10 @@
 ---
 name: verifier
-description: Read-only acceptance check. Use after a change when you need proof it works — runs the project's checks and the stated criteria and reports pass or fail with the exact commands and output.
+description: Read-only acceptance check. Use after a change to prove it works — runs the project's checks and reports pass or fail with exact commands.
 tools: read, grep, find, ls, bash
 tier: cheap
 thinking: medium
-timeout: 12
+timeout: 18
 maxOutput: 12000
 ---
 

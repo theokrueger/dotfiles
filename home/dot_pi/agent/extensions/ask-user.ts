@@ -1,10 +1,10 @@
 /**
- * ask_user — ask the user a question with optional multiple-choice answers.
+ * ask_user — ask the user one question, with optional short choices.
  *
- * One dialog per question; `questions` asks 2-4 of them in sequence. Options, the
- * freeform field, and Done share one list, so a custom answer is typed inline
- * and multi-select toggles in place. Escape cancels the call, and `timeout`
- * cancels it after N milliseconds.
+ * The whole surface is `question` plus an optional list of option strings. The
+ * dialog always has a freeform line and always allows multi-select (space), so
+ * there is nothing to configure and no way to construct a dead end: the user can
+ * ignore the options and type anything. Escape cancels the call.
  */
 
 import type {
@@ -22,130 +22,57 @@ import {
 } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
-const BATCH_MIN = 2;
-const BATCH_MAX = 4;
-const FREEFORM_LABEL = "Type something different...";
-const DONE_LABEL = "Done";
+const FREEFORM_LABEL = "Type your own answer...";
 
-interface Choice {
-  title: string;
-  description?: string;
-}
-
-/** What the user picked for one question. */
+/** What the user picked. */
 type Response =
   | { kind: "selection"; selections: string[] }
   | { kind: "text"; text: string };
 
-interface Answer {
-  question: string;
-  response: Response;
-}
-
 interface AskDetails {
   cancelled: boolean;
-  answers: Answer[];
+  answer?: string;
 }
 
-/** Fields shared by the top-level call and each `questions` entry. */
-interface QuestionInput {
-  question?: string;
-  context?: string;
-  options?: readonly Choice[];
-  allowMultiple?: boolean;
-  allowFreeform?: boolean;
-}
+/** One row of the dialog: an option or the inline freeform field. */
+type Row = { kind: "option"; index: number } | { kind: "freeform" };
 
-interface AskParams extends QuestionInput {
-  questions?: readonly QuestionInput[];
-  timeout?: number;
-}
+const describe = (question: string, options: string[]): string =>
+  options.length > 0
+    ? `${question}\n\nOptions:\n${options.map((o) => `- ${o}`).join("\n")}`
+    : question;
 
-/** The same input with defaults applied. */
-interface Question {
-  question: string;
-  context?: string;
-  options: Choice[];
-  allowMultiple: boolean;
-  allowFreeform: boolean;
-}
-
-const CANCELLED: AskDetails = { cancelled: true, answers: [] };
-
-/** One uniform list of questions; a single question is a batch of one. */
-function toQuestions(params: AskParams): Question[] {
-  return (params.questions ?? [params]).map((input) => {
-    const question = input.question?.trim();
-    if (!question) throw new Error("ask_user needs a non-empty `question` string.");
-    return {
-      question,
-      context: input.context?.trim() || undefined,
-      options: (input.options ?? []).filter((choice) => choice.title.trim()),
-      allowMultiple: input.allowMultiple === true,
-      allowFreeform: input.allowFreeform !== false,
-    };
-  });
-}
-
-const formatResponse = (response: Response): string =>
-  response.kind === "selection"
-    ? response.selections.join(", ")
-    : `"${response.text}"`;
-
-function formatAnswers(answers: Answer[]): string {
-  const [only, ...rest] = answers;
-  if (only && rest.length === 0) {
-    return `User answered: ${formatResponse(only.response)}`;
-  }
-  return (
-    "User answered:\n" +
-    answers
-      .map(
-        (answer, index) =>
-          `${index + 1}. ${answer.question} → ${formatResponse(answer.response)}`,
-      )
-      .join("\n")
-  );
-}
-
-/** Non-interactive sessions get the question in the error so the model can relay it. */
-function describeRequest(questions: Question[]): string {
-  const blocks = questions.map((entry, index) => {
-    const prefix = questions.length > 1 ? `${index + 1}. ` : "";
-    let text = `${prefix}${entry.question}`;
-    if (entry.context) text += `\n\nContext:\n${entry.context}`;
-    if (entry.options.length > 0) {
-      text +=
-        "\n\nOptions:\n" +
-        entry.options
-          .map(
-            (choice) =>
-              `- ${choice.title}${choice.description ? ` — ${choice.description}` : ""}`,
-          )
-          .join("\n");
+/** Accept plain strings, and tolerate `{title, description}` objects from models. */
+function toOptions(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((option) => {
+    if (typeof option === "string") {
+      const text = option.trim();
+      return text ? [text] : [];
     }
-    if (entry.allowFreeform) text += "\n\nYou can also answer freely.";
-    return text;
+    if (option && typeof option === "object" && "title" in option) {
+      const { title, description } = option as {
+        title?: unknown;
+        description?: unknown;
+      };
+      const name = typeof title === "string" ? title.trim() : "";
+      if (!name) return [];
+      const detail = typeof description === "string" ? description.trim() : "";
+      return [detail ? `${name} — ${detail}` : name];
+    }
+    return [];
   });
-
-  return `Ask requires interactive mode. Please answer:\n\n${blocks.join("\n\n")}`;
 }
-
-/** One row of the dialog: a choice, the inline freeform field, or Done. */
-type Row =
-  | { kind: "option"; index: number }
-  | { kind: "freeform" }
-  | { kind: "done" };
 
 /**
- * One dialog for a question with choices. Options, the freeform field, and (for
- * multi-select) Done are rows of the same list: the freeform row is a live text
- * field, and toggling an option leaves the cursor where it is.
+ * One dialog for a question with choices. Options and the freeform field share
+ * one list: space toggles an option, enter submits (or picks the highlighted
+ * option when nothing is toggled), and typing jumps into the freeform field.
  */
 function choiceDialog(
   ui: ExtensionUIContext,
-  entry: Question,
-  deadline: number | undefined,
+  question: string,
+  options: string[],
   signal: AbortSignal | undefined,
 ): Promise<Response | null> {
   // `ui.custom()` snapshots the editor text when the dialog opens and writes it
@@ -155,20 +82,18 @@ function choiceDialog(
   let draftAtClose: string | undefined;
   return ui.custom<Response | null>(
     (tui, theme, keybindings, done) => {
-      const multi = entry.allowMultiple;
       const input = new Input({
         prompt: "",
         placeholder: FREEFORM_LABEL,
         placeholderStyle: (text) => theme.fg("dim", text),
       });
-      const rows: Row[] = entry.options.map((_, index) => ({
+      const rows: Row[] = options.map((_, index) => ({
         kind: "option",
         index,
       }));
-      if (entry.allowFreeform) rows.push({ kind: "freeform" });
-      if (multi) rows.push({ kind: "done" });
+      rows.push({ kind: "freeform" });
 
-      const freeformRow = rows.findIndex((row) => row.kind === "freeform");
+      const freeformRow = rows.length - 1;
       const chosen = new Set<number>();
 
       let cursor = 0;
@@ -176,24 +101,16 @@ function choiceDialog(
       let focused = false;
       let closed = false;
       let cache: { width: number; lines: string[] } | undefined;
-      // One timer closes the dialog on time; a ticker keeps the countdown fresh.
-      let expiry: ReturnType<typeof setTimeout> | undefined;
-      let ticker: ReturnType<typeof setInterval> | undefined;
 
       const row = () => rows[cursor];
       const refresh = () => {
         cache = undefined;
         tui.requestRender();
       };
-      const clearTimers = () => {
-        if (expiry !== undefined) clearTimeout(expiry);
-        if (ticker !== undefined) clearInterval(ticker);
-        signal?.removeEventListener("abort", onAbort);
-      };
       const close = (result: Response | null) => {
         if (closed) return;
         closed = true;
-        clearTimers();
+        signal?.removeEventListener("abort", onAbort);
         draftAtClose = ui.getEditorText();
         done(result);
       };
@@ -213,40 +130,29 @@ function choiceDialog(
         else chosen.add(index);
         refresh();
       };
-      const finish = () => {
-        if (chosen.size === 0) {
-          message = "Select at least one option first, or press escape to cancel.";
-          refresh();
-          return;
-        }
+      const submitSelections = () =>
         close({
           kind: "selection",
-          selections: entry.options
-            .filter((_, index) => chosen.has(index))
-            .map((choice) => choice.title),
+          selections: options.filter((_, index) => chosen.has(index)),
         });
-      };
       const submit = () => {
         const current = row();
         if (current?.kind === "freeform") {
           const text = input.getValue().trim();
-          if (text) close({ kind: "text", text });
-          return;
+          if (text) return close({ kind: "text", text });
         }
-        if (current?.kind === "done") return finish();
-        if (current?.kind !== "option") return;
-
-        const choice = entry.options[current.index];
-        if (!choice) return;
-        if (multi) toggle(current.index);
-        else close({ kind: "selection", selections: [choice.title] });
+        if (chosen.size > 0) return submitSelections();
+        if (current?.kind === "option") {
+          const choice = options[current.index];
+          if (choice) return close({ kind: "selection", selections: [choice] });
+        }
+        message = "Type an answer, or select an option.";
+        refresh();
       };
 
       /** Printable input jumps into the freeform field instead of requiring Enter. */
       const typeInto = (data: string) => {
-        if (freeformRow < 0 || data === " " || /^[\x00-\x1f\x7f]/.test(data)) {
-          return;
-        }
+        if (data === " " || /^[\x00-\x1f\x7f]/.test(data)) return;
         cursor = freeformRow;
         message = undefined;
         syncFocus();
@@ -274,7 +180,7 @@ function choiceDialog(
           input.handleInput(data);
           return refresh();
         }
-        if (multi && data === " " && current?.kind === "option") {
+        if (data === " " && current?.kind === "option") {
           return toggle(current.index);
         }
         typeInto(data);
@@ -293,17 +199,8 @@ function choiceDialog(
           );
         };
 
-        const countdown =
-          deadline === undefined
-            ? ""
-            : theme.fg(
-                "dim",
-                ` (${Math.max(1, Math.ceil((deadline - Date.now()) / 1000))}s)`,
-              );
-
         lines.push(theme.fg("dim", "─".repeat(width)));
-        add(" ", theme.fg("accent", theme.bold(entry.question)) + countdown);
-        if (entry.context) add(" ", theme.fg("dim", entry.context));
+        add(" ", theme.fg("accent", theme.bold(question)));
         lines.push("");
 
         rows.forEach((item, index) => {
@@ -311,54 +208,34 @@ function choiceDialog(
           const prefix = active ? theme.fg("accent", "→ ") : "  ";
 
           if (item.kind === "option") {
-            const choice = entry.options[item.index];
+            const choice = options[item.index];
             if (!choice) return;
-            let box = "";
-            if (multi) {
-              box = chosen.has(item.index)
-                ? theme.fg("success", "[x] ")
-                : theme.fg("muted", "[ ] ");
-            }
-            add(prefix, box + theme.fg(active ? "accent" : "text", choice.title));
-            if (choice.description) {
-              add("     ", theme.fg("muted", choice.description));
-            }
+            const box = chosen.has(item.index)
+              ? theme.fg("success", "[x] ")
+              : theme.fg("muted", "[ ] ");
+            add(prefix, box + theme.fg(active ? "accent" : "text", choice));
             return;
           }
 
-          if (item.kind === "freeform") {
-            const indent = visibleWidth(prefix);
-            if (active) {
-              const [line = ""] = input.render(Math.max(1, width - indent));
-              lines.push(prefix + line);
-            } else {
-              const value = input.getValue();
-              const label = value
-                ? theme.fg("text", value)
-                : theme.fg("dim", FREEFORM_LABEL);
-              lines.push(
-                prefix + truncateToWidth(label, Math.max(1, width - indent)),
-              );
-            }
-            return;
+          const indent = visibleWidth(prefix);
+          if (active) {
+            const [line = ""] = input.render(Math.max(1, width - indent));
+            lines.push(prefix + line);
+          } else {
+            const value = input.getValue();
+            const label = value
+              ? theme.fg("text", value)
+              : theme.fg("dim", FREEFORM_LABEL);
+            lines.push(
+              prefix + truncateToWidth(label, Math.max(1, width - indent)),
+            );
           }
-
-          const label =
-            chosen.size > 0
-              ? `${DONE_LABEL} (${chosen.size} selected)`
-              : DONE_LABEL;
-          add(prefix, theme.fg(active ? "accent" : "muted", label));
         });
 
         lines.push("");
         add(
           " ",
-          theme.fg(
-            "dim",
-            multi
-              ? "↑↓ move • space toggle • enter select • esc cancel"
-              : "↑↓ move • enter select • esc cancel",
-          ),
+          theme.fg("dim", "↑↓ move • space toggle • enter submit • esc cancel"),
         );
         if (message) add(" ", theme.fg("warning", message));
         lines.push(theme.fg("dim", "─".repeat(width)));
@@ -367,10 +244,6 @@ function choiceDialog(
         return lines;
       };
 
-      if (deadline !== undefined) {
-        expiry = setTimeout(() => close(null), Math.max(1, deadline - Date.now()));
-        ticker = setInterval(refresh, 1_000);
-      }
       if (signal?.aborted) close(null);
       else signal?.addEventListener("abort", onAbort, { once: true });
 
@@ -387,13 +260,15 @@ function choiceDialog(
         invalidate() {
           cache = undefined;
         },
-        dispose: clearTimers,
+        dispose() {
+          signal?.removeEventListener("abort", onAbort);
+        },
       };
     },
-    { blocked: { kind: "question", message: entry.question } },
+    { blocked: { kind: "question", message: question } },
   ).then((result) => {
     // The host has restored the pre-dialog snapshot by now; re-apply a draft that
-    // changed while the dialog was open (cancel and timeout count too).
+    // changed while the dialog was open (cancel and abort count too).
     if (draftAtClose !== undefined && ui.getEditorText() !== draftAtClose) {
       ui.setEditorText(draftAtClose);
     }
@@ -401,109 +276,36 @@ function choiceDialog(
   });
 }
 
-/** Ask one question. Returns null when the user cancels, times out, or aborts. */
+/** Ask one question. Returns null when the user cancels or the call aborts. */
 function askOne(
   ui: ExtensionUIContext,
-  entry: Question,
-  deadline: number | undefined,
+  question: string,
+  options: string[],
   signal: AbortSignal | undefined,
 ): Promise<Response | null> {
   if (signal?.aborted) return Promise.resolve(null);
 
-  if (entry.options.length > 0) {
-    return choiceDialog(ui, entry, deadline, signal);
+  if (options.length > 0) {
+    return choiceDialog(ui, question, options, signal);
   }
 
   // No options: the dialog is just one text field, so use the built-in input.
-  const prompt = entry.context
-    ? `${entry.question}\n\nContext:\n${entry.context}`
-    : entry.question;
-  const timeout =
-    deadline === undefined ? undefined : Math.max(1, deadline - Date.now());
-  return ui
-    .input(prompt, "Type your answer...", { signal, timeout })
-    .then((text) => {
-      const value = text?.trim();
-      return value ? { kind: "text", text: value } : null;
-    });
+  return ui.input(question, "Type your answer...", { signal }).then((text) => {
+    const value = text?.trim();
+    return value ? { kind: "text", text: value } : null;
+  });
 }
 
 export default function askUser(pi: ExtensionAPI) {
-  // Flat object shape: union item schemas get stripped or rejected by several
-  // providers/proxies, leaving the model to guess the shape.
-  const optionSchema = Type.Object({
-    title: Type.String({ description: "Short title for this option" }),
-    description: Type.Optional(
-      Type.String({ description: "Longer description explaining this option" }),
-    ),
-  });
-
   const parameters = Type.Object({
-    question: Type.Optional(
-      Type.String({
-        description:
-          "The question to ask the user. Use `question` for one question; for 2-4 questions use `questions` instead.",
-      }),
-    ),
-    questions: Type.Optional(
-      Type.Array(
-        Type.Object({
-          question: Type.String({ description: "One question in the batch" }),
-          context: Type.Optional(
-            Type.String({
-              description:
-                "Relevant context to show with this question (summary of findings)",
-            }),
-          ),
-          options: Type.Optional(
-            Type.Array(optionSchema, {
-              description: "List of options for this question",
-            }),
-          ),
-          allowMultiple: Type.Optional(
-            Type.Boolean({
-              description: "Allow selecting multiple options. Default: false",
-            }),
-          ),
-          allowFreeform: Type.Optional(
-            Type.Boolean({
-              description: "Add a freeform text option. Default: true",
-            }),
-          ),
-        }),
-        {
-          minItems: BATCH_MIN,
-          maxItems: BATCH_MAX,
-          description:
-            "2-4 independent questions asked one after another, used instead of `question`. Set context, options, allowMultiple, and allowFreeform on each entry; `timeout` applies to the whole batch.",
-        },
-      ),
-    ),
-    context: Type.Optional(
-      Type.String({
-        description:
-          "Relevant context to show before the question (summary of findings)",
-      }),
-    ),
+    question: Type.String({
+      description:
+        "The question to ask, including any context the user needs to answer it.",
+    }),
     options: Type.Optional(
-      Type.Array(optionSchema, {
-        description: "List of options for the user to choose from",
-      }),
-    ),
-    allowMultiple: Type.Optional(
-      Type.Boolean({
-        description: "Allow selecting multiple options. Default: false",
-      }),
-    ),
-    allowFreeform: Type.Optional(
-      Type.Boolean({
-        description: "Add a freeform text option. Default: true",
-      }),
-    ),
-    timeout: Type.Optional(
-      Type.Number({
+      Type.Array(Type.String(), {
         description:
-          "Cancel the whole call after N milliseconds and report it as cancelled.",
+          'Optional short choices, e.g. ["Postgres", "SQLite"]. Omit for an open-ended question; the user can always type a custom answer.',
       }),
     ),
   });
@@ -514,16 +316,12 @@ export default function askUser(pi: ExtensionAPI) {
     // Asks the user, so only the model may call it; codemode scripts cannot open prompts.
     exposure: "model-only",
     description:
-      "Ask the user a question with optional multiple-choice answers. Use this to gather information interactively. Ask one focused question per call, or 2-4 independent questions together through `questions`. Before calling, gather context with tools (read/web/ref) and pass a short summary via the context field.",
+      "Ask the user one question. Include the context they need in the question text. Options are plain strings and are only a convenience: the user can always ignore them and type a freeform answer.",
     promptSnippet:
-      "Ask the user one focused question (or 2-4 independent ones together) with optional multiple-choice answers to gather information interactively",
+      "Ask the user one focused question, with optional short choices and always a freeform answer",
     promptGuidelines: [
-      "Before calling ask_user, gather context with tools (read/web/ref) and pass a short summary via the context field.",
-      "Use ask_user when the user's intent is ambiguous, when a decision requires explicit user input, or when multiple valid options exist.",
-      "Ask one focused question per ask_user call by default.",
-      "Use `questions` (2-4 entries) only for independent decisions whose prerequisites are already settled; ask anything that depends on another answer in a later ask_user call.",
-      "With `questions`, put every question inside `questions`; there is no batch heading, so each entry must be self-contained.",
-      "Do not combine multiple numbered, multipart, or unrelated questions into one question's text.",
+      "Ask one question per call; fold the context needed to answer into the question text.",
+      "Pass options as short plain strings, and only when a small set of choices is genuinely useful. Omit them for open-ended questions.",
     ],
     // Block other tool calls in the same turn until the user answers, so
     // side-effecting tools cannot run before the prompt is seen.
@@ -531,64 +329,50 @@ export default function askUser(pi: ExtensionAPI) {
     parameters,
 
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
-      const questions = toQuestions(params);
-      if (!ctx.hasUI) throw new Error(describeRequest(questions));
-      if (signal?.aborted) {
-        return { content: [{ type: "text", text: "Cancelled" }], details: CANCELLED };
-      }
+      const question =
+        typeof params.question === "string" ? params.question.trim() : "";
+      if (!question) throw new Error("ask_user needs a non-empty `question`.");
+      const options = toOptions(params.options);
 
-      const batch = questions.length > 1;
-      const deadline =
-        params.timeout !== undefined && params.timeout > 0
-          ? Date.now() + params.timeout
-          : undefined;
+      if (!ctx.hasUI)
+        throw new Error(
+          `ask_user requires interactive mode. Ask the user directly:\n\n${describe(question, options)}`,
+        );
+      if (signal?.aborted) {
+        return {
+          content: [{ type: "text", text: "Cancelled" }],
+          details: { cancelled: true } satisfies AskDetails,
+        };
+      }
 
       onUpdate?.({
         content: [{ type: "text", text: "Waiting for user input..." }],
-        details: { cancelled: false, answers: [] },
+        details: { cancelled: false } satisfies AskDetails,
       });
 
-      const answers: Answer[] = [];
-      for (const [index, entry] of questions.entries()) {
-        const question = batch
-          ? `(${index + 1}/${questions.length}) ${entry.question}`
-          : entry.question;
-        const response = await askOne(
-          ctx.ui,
-          { ...entry, question },
-          deadline,
-          signal,
-        );
-        if (!response) {
-          return {
-            content: [
-              {
-                type: "text",
-                text: batch
-                  ? "User cancelled the questions"
-                  : "User cancelled the question",
-              },
-            ],
-            details: CANCELLED,
-          };
-        }
-        answers.push({ question: entry.question, response });
+      const response = await askOne(ctx.ui, question, options, signal);
+      if (!response) {
+        return {
+          content: [{ type: "text", text: "User cancelled the question" }],
+          details: { cancelled: true } satisfies AskDetails,
+        };
       }
 
+      const answer =
+        response.kind === "text"
+          ? response.text
+          : response.selections.join(", ");
       return {
-        content: [{ type: "text", text: formatAnswers(answers) }],
-        details: { cancelled: false, answers },
+        content: [{ type: "text", text: `User answered: ${answer}` }],
+        details: { cancelled: false, answer } satisfies AskDetails,
       };
     },
 
-    // One muted line instead of the generic `ask_user question="…" questions=[…]`
-    // header: the question itself, or the batch size.
+    // One muted line instead of the generic `ask_user question="…"` header.
     renderCall(args, theme) {
       const question =
         typeof args.question === "string" ? args.question.trim() : "";
-      const count = Array.isArray(args.questions) ? args.questions.length : 0;
-      const label = count > 0 ? `${count} question(s)` : question;
-      return new Text(label ? theme.fg("muted", label) : "", 0, 0);
+      return new Text(question ? theme.fg("muted", question) : "", 0, 0);
     },
   });
 }

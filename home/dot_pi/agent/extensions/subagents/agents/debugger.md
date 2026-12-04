@@ -1,10 +1,10 @@
 ---
 name: debugger
-description: Read-only failure isolation. Use when something fails and the cause is unknown — reproduces the failure, narrows it to a specific line with proof, and proposes the minimal fix without editing.
+description: Read-only failure isolation. Use when something fails and the cause is unknown — reproduces it, pinpoints the responsible line with proof, and proposes the minimal fix.
 tools: read, grep, find, ls, bash
 tier: deep
 thinking: high
-timeout: 10
+timeout: 15
 maxOutput: 12000
 ---
 

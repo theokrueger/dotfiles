@@ -1,10 +1,10 @@
 ---
 name: planner
-description: Read-only implementation planner. Use after recon, before a multi-file change, or when the approach is unsettled — returns ordered steps with named files, seams, risks, and verification.
+description: Read-only implementation planner. Use after recon, before a multi-file change, or when the approach is unsettled — returns ordered steps, seams, risks, and verification.
 tools: read, grep, find, ls
 tier: deep
 thinking: high
-timeout: 8
+timeout: 12
 maxOutput: 16000
 ---
 

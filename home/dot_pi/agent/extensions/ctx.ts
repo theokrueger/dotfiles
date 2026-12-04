@@ -1,11 +1,11 @@
 /**
- * Freehand memory: the conversation as an editable JSON file, plus a meter.
+ * Editable context: the conversation as an editable JSON file, plus a meter.
  *
- * The mirror lives beside the session and is rebuilt from the newest `freeform`
+ * The mirror lives beside the session and is rebuilt from the newest `ctx`
  * state on the branch, so pruning survives resume and branch switches. Accepted
  * edits are appended as custom state entries, not compaction summaries. A meter
- * is filed as a custom entry plus a line in the mirror, so it stays out of the
- * session tree while the model still sees (and can prune) the budget line.
+ * lives only in the mirror, so it stays out of the session tree while the model
+ * still sees (and can prune) the budget line.
  */
 
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -18,27 +18,23 @@ import type {
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Usage } from "@earendil-works/pi-ai";
 
-const SUFFIX = ".freeform.json";
+const SUFFIX = ".ctx.json";
 const METER_TYPE = "meter";
-const REJECT_TYPE = "freeform-reject";
-const STATE_TYPE = "freeform";
+const REJECT_TYPE = "ctx-reject";
+const STATE_TYPE = "ctx";
 const STATE_VERSION = 1;
-const SECTION = "freeform";
+const SECTION = "ctx";
 
 /** Path and edit instructions; everything else stays in SYSTEM.md. */
 const guide = (path: string) =>
   `Your editable context is the JSON message array at ${path}. If the file changes, the new version takes over the context. To view an image, add it as an image block, {"type": "image", "data": "<base64>", "mimeType": "image/png"}, to a user message in that file. Be cache-aware in your edits.`
-
-/** pi installs the prompt itself, so drop system messages. */
-const chat = (messages: readonly AgentMessage[]) =>
-  messages.filter((message) => message.role !== "system");
 
 /** Beside the session file; ephemeral sessions use a temp path. */
 function transcriptPath(ctx: ExtensionContext): string {
   const { sessionManager } = ctx;
   const file = sessionManager.getSessionFile();
   if (file) return `${file.replace(/\.jsonl$/, "")}${SUFFIX}`;
-  return join(tmpdir(), "pi-freeform", `${sessionManager.getSessionId()}${SUFFIX}`);
+  return join(tmpdir(), "pi-ctx", `${sessionManager.getSessionId()}${SUFFIX}`);
 }
 
 type Loose = Record<string, unknown>;
@@ -149,9 +145,9 @@ function normalizeMessage(value: unknown): Normalized {
         message: {
           role: "assistant",
           content,
-          api: typeof value.api === "string" ? value.api : "freeform",
-          provider: typeof value.provider === "string" ? value.provider : "freeform",
-          model: typeof value.model === "string" ? value.model : "freeform",
+          api: typeof value.api === "string" ? value.api : "ctx",
+          provider: typeof value.provider === "string" ? value.provider : "ctx",
+          model: typeof value.model === "string" ? value.model : "ctx",
           usage: isUsage(value.usage) ? value.usage : zeroUsage(),
           stopReason,
           timestamp: ts,
@@ -282,7 +278,7 @@ const isSnapshot = (value: unknown): value is Snapshot =>
   value.base >= 0 &&
   (value.last === undefined || typeof value.last === "string");
 
-/** The newest freeform state on the current branch, if any. */
+/** The newest ctx state on the current branch, if any. */
 function snapshotOf(ctx: ExtensionContext): Snapshot | undefined {
   let found: Snapshot | undefined;
   for (const entry of ctx.sessionManager.getBranch()) {
@@ -308,12 +304,14 @@ function messageKey(message: AgentMessage): string {
   ].join("\u0000");
 }
 
-/** Told to the model when its edit does not parse; the file is left as written. */
-const rejected = (problem: string): AgentMessage =>
+/** Told to the model when its edit does not parse; the file is reverted when possible. */
+const rejected = (problem: string, reverted: boolean): AgentMessage =>
   ({
     role: "custom",
     customType: REJECT_TYPE,
-    content: `[freeform] Edit rejected: ${problem}. Previous context applies; fix the entry and retry.`,
+    content: reverted
+      ? `[ctx] Edit rejected: ${problem}. The file was reverted to the previous working context; re-read it before retrying.`
+      : `[ctx] Edit rejected: ${problem}. Previous context applies, but the file could not be reverted; restore it before retrying.`,
     display: true,
     timestamp: Date.now(),
   }) as AgentMessage;
@@ -358,6 +356,7 @@ export default function (pi: ExtensionAPI) {
     sentAt = 0;
     restoring = true;
     stale = true;
+    pending = null;
   };
 
   /** Adopt the newest state on this branch, if the seam it recorded still exists. */
@@ -370,7 +369,7 @@ export default function (pi: ExtensionAPI) {
       if (index < 0) return;
       at = index + 1;
     }
-    if (at < 0 || at > keys.length) return;
+    if (at > keys.length) return;
     edited = snapshot.messages;
     seenKeys = keys.slice(0, at);
   };
@@ -405,7 +404,7 @@ export default function (pi: ExtensionAPI) {
     const keys = session.map(messageKey);
     if (restoring) {
       restoring = false;
-      if (!edited) restore(ctx, keys);
+      restore(ctx, keys);
     }
     const continues =
       seenKeys.length <= keys.length &&
@@ -417,10 +416,9 @@ export default function (pi: ExtensionAPI) {
     const file = transcriptPath(ctx);
     const disk = await readFile(file, "utf8").catch(() => null);
 
-    // A file we did not write is the model's edit; a rejected edit is left in
-    // place so the model can fix the one entry that failed.
+    // A file we did not write is the model's edit. A rejected edit is discarded:
+    // the working context is written back below, so a retry starts from clean state.
     let problem: string | undefined;
-    let accepted = false;
     if (disk !== null && !stale && disk !== sent) {
       const parsed = parseTranscript(disk);
       if ("error" in parsed) problem = parsed.error;
@@ -432,19 +430,17 @@ export default function (pi: ExtensionAPI) {
           ...parsed.messages,
           ...session.slice(from).filter((message) => !known.has(messageKey(message))),
         ];
-        accepted = true;
+        save(ctx, keys);
       }
     }
     stale = false;
-    if (accepted) save(ctx, keys);
 
-    const history = chat(edited ?? session);
-    if (problem) return { messages: [...history, rejected(problem)] };
+    const history = edited ?? session;
 
-    // File the meter into the mirror rather than sending it as a message: session
-    // custom entries stay out of /tree, and the model can still prune the line.
-    // It belongs at the end of the assistant's turn, before anything the user has
-    // said since, so a queued prompt does not end up above the budget line.
+    // Add the meter to the mirror rather than sending it as a message, so the
+    // model still sees (and can prune) the line without a session entry. It belongs
+    // at the end of the assistant's turn, before anything the user has said since,
+    // so a queued prompt does not end up above the budget line.
     if (pending !== null) {
       let at = history.length;
       while (at > 0 && history[at - 1].role === "user") at -= 1;
@@ -453,6 +449,24 @@ export default function (pi: ExtensionAPI) {
     }
     const messages = edited ?? history;
     const json = JSON.stringify(messages, null, 2);
+
+    if (problem) {
+      // Discard the rejected edit rather than leaving invalid JSON on disk.
+      // `sent` is only advanced once the revert is durable, so a failed write
+      // retries on the next request instead of being mistaken for a model edit.
+      let reverted = false;
+      try {
+        await mkdir(dirname(file), { recursive: true });
+        await writeFile(file, json, "utf8");
+        sent = json;
+        sentAt = session.length;
+        reverted = true;
+      } catch {
+        // Keep the previous `sent`; the next context pass will try again.
+      }
+      return { messages: [...messages, rejected(problem, reverted)] };
+    }
+
     if (json !== disk) {
       await mkdir(dirname(file), { recursive: true });
       await writeFile(file, json, "utf8");
@@ -462,13 +476,12 @@ export default function (pi: ExtensionAPI) {
     return edited ? { messages } : undefined;
   });
 
-  // Record the meter as a session entry and hand it to the next request, where it
-  // becomes a mirror message. Never sendMessage here: `agent_end` still counts as
-  // streaming, so an unguarded send is steered into the agent, which replies,
-  // ends, meters again, and loops forever.
+  // Hand the meter to the next request, where it becomes a mirror message. Never
+  // sendMessage here: `agent_end` still counts as streaming, so an unguarded send
+  // is steered into the agent, which replies, ends, meters again, and loops
+  // forever.
   pi.on("agent_end", (_event, ctx) => {
     pending = meter(ctx, turns(ctx));
-    pi.appendEntry(METER_TYPE, { content: pending });
   });
 
   pi.on("session_start", () => reset());

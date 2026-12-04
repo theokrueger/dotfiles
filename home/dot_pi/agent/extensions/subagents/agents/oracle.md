@@ -1,10 +1,10 @@
 ---
 name: oracle
-description: Read-only second opinion on a decision or direction. Use before committing to a risky approach, when a plan looks wrong, or when a fix has already failed twice — challenges the reasoning and recommends the safest next move.
+description: Read-only second opinion. Use before a risky commitment, when a plan looks wrong, or after two failed fixes — challenges the reasoning and names the safest next move.
 tools: read, grep, find, ls, bash
 tier: deep
 thinking: high
-timeout: 8
+timeout: 12
 maxOutput: 12000
 ---
 
