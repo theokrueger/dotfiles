@@ -27,7 +27,7 @@ const SECTION = "ctx";
 
 /** Path and edit instructions; everything else stays in SYSTEM.md. */
 const guide = (path: string) =>
-  `Your editable context is the JSON message array at ${path}. If the file changes, the new version takes over the context. To view an image, add it as an image block, {"type": "image", "data": "<base64>", "mimeType": "image/png"}, to a user message in that file. Be cache-aware in your edits.`
+  `Your editable context is the JSON message array at ${path}. If the file changes, the new version takes over the context. To view an image, add it as an image block, {"type": "image", "data": "<base64>", "mimeType": "image/png"}, to a user message in that file. Be cache-aware when you perform edits, and only peform them at turn boundaries.`
 
 /** Beside the session file; ephemeral sessions use a temp path. */
 function transcriptPath(ctx: ExtensionContext): string {
