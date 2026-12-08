@@ -1,4 +1,0 @@
-{
-  "$schema": "https://pi.dev/schemas/keybindings.schema.json",
-  "tui.altScreen.bottom": "ctrl+pageDown"
-}
